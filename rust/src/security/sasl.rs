@@ -907,6 +907,269 @@ mod negotiation_tests {
         server.write_all(&payload).await.unwrap();
     }
 
+    fn digest_token_fixture() -> TokenProto {
+        let mut identifier = vec![0]; // Writable delegation-token identifier version.
+        for value in ["test-owner", "test-renewer", ""] {
+            identifier.push(value.len() as u8);
+            identifier.extend_from_slice(value.as_bytes());
+        }
+        identifier.push(0); // issue_date
+        identifier.push(0x88); // Positive eight-byte Writable VLong.
+        identifier.extend_from_slice(&i64::MAX.to_be_bytes()); // max_date
+        identifier.extend_from_slice(&[1, 1]); // sequence_number, master_key_id
+        TokenProto {
+            identifier,
+            password: b"test-delegation-password".to_vec(),
+            kind: HDFS_DELEGATION_TOKEN.to_string(),
+            service: "test".to_string(),
+        }
+    }
+
+    fn digest_test_runs_in_child(test_name: &str) -> bool {
+        const CHILD_TEST: &str = "CHALK_HDFS_DIGEST_CHILD_TEST";
+        let test_name = format!(
+            "{}::{test_name}",
+            module_path!().split_once("::").unwrap().1
+        );
+        if let Ok(child_test) = std::env::var(CHILD_TEST) {
+            assert_eq!(
+                child_test, test_name,
+                "unexpected subprocess test selection"
+            );
+            return true;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let token_path = directory.path().join("tokens");
+        let credentials = crate::proto::common::CredentialsProto {
+            tokens: vec![crate::proto::common::CredentialsKvProto {
+                alias: "test".to_string(),
+                token: Some(digest_token_fixture()),
+                secret: None,
+            }],
+            secrets: vec![],
+        };
+        let mut storage = b"HDTS\x01".to_vec();
+        credentials.encode_length_delimited(&mut storage).unwrap();
+        std::fs::write(&token_path, storage).unwrap();
+        // Only the exact-test subprocess receives the credentials and sentinel.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                test_name.as_str(),
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_TEST, &test_name)
+            .env("HADOOP_TOKEN_FILE_LOCATION", token_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let timed_out = loop {
+            if child.try_wait().unwrap().is_some() {
+                break false;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                break true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !timed_out
+                && output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "DIGEST subprocess failed (timeout={timed_out}):\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    // RFC 2831 section 2.1.2.1, qop=auth and nonce-count 00000001.
+    fn digest_auth_proofs(
+        username: &str,
+        realm: &str,
+        password: &str,
+        nonce: &str,
+        cnonce: &str,
+        digest_uri: &str,
+    ) -> (String, String) {
+        use md5::{Digest, Md5};
+        let mut a1 = Md5::digest(format!("{username}:{realm}:{password}")).to_vec();
+        a1.extend_from_slice(format!(":{nonce}:{cnonce}").as_bytes());
+        let ha1 = hex::encode(Md5::digest(a1));
+        let proof = |method| {
+            let ha2 = hex::encode(Md5::digest(format!("{method}:{digest_uri}")));
+            hex::encode(Md5::digest(format!(
+                "{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}"
+            )))
+        };
+        (proof("AUTHENTICATE"), proof(""))
+    }
+
+    async fn digest_negotiation_handoff(proof_in_challenge: bool, corrupt_proof: bool) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path(), "kerberos", Some("false"));
+        let (client, mut server) = socket_pair().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let client = async {
+                let result = negotiate_sasl_session(client, "test", &config).await;
+                if corrupt_proof {
+                    assert!(matches!(
+                        result,
+                        Err(HdfsError::SASLError(reason))
+                            if reason == "rspauth from server did not match"
+                    ));
+                } else {
+                    let (user, mut reader, mut writer) = result.unwrap();
+                    assert_eq!(user.real_user, None);
+                    assert_eq!(user.effective_user, None);
+                    writer.write_all(b"request").await.unwrap();
+                    let mut data = [0; 8];
+                    reader.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"response");
+                }
+            };
+            let server = async {
+                let negotiate = read_request(&mut server).await;
+                assert_eq!(negotiate.state(), SaslState::Negotiate);
+                assert!(negotiate.auths.is_empty());
+                assert!(negotiate.token.is_none());
+                let auth = SaslAuth {
+                    method: "TOKEN".to_string(),
+                    mechanism: "DIGEST-MD5".to_string(),
+                    protocol: Some("hdfs".to_string()),
+                    server_id: Some("test".to_string()),
+                    challenge: Some(b"realm=default,nonce=server-nonce,qop=auth".to_vec()),
+                };
+                let mut offer = simple_offer();
+                offer.auths.push(auth.clone());
+                send_reply(&mut server, &offer).await;
+                let initiate = read_request(&mut server).await;
+                assert_eq!(initiate.state(), SaslState::Initiate);
+                let mut selected = auth;
+                selected.challenge = None;
+                assert_eq!(initiate.auths, vec![selected]);
+                let response = std::str::from_utf8(initiate.token.as_deref().unwrap()).unwrap();
+                let fields: HashMap<_, _> = response
+                    .split(',')
+                    .map(|field| {
+                        let (key, value) = field.split_once('=').unwrap();
+                        (key, value.trim_matches('"'))
+                    })
+                    .collect();
+                assert_eq!(fields.len(), 9);
+                let token = digest_token_fixture();
+                let username = STANDARD.encode(token.identifier);
+                let password = STANDARD.encode(token.password);
+                assert_eq!(fields["username"], username);
+                assert_eq!(fields["realm"], "default");
+                assert_eq!(fields["nonce"], "server-nonce");
+                assert_eq!(fields["nc"], "00000001");
+                assert_eq!(fields["qop"], "auth");
+                assert_eq!(fields["digest-uri"], "hdfs/test");
+                assert_eq!(fields["charset"], "utf-8");
+                assert!(!fields["cnonce"].is_empty());
+                let (client_proof, mut server_proof) = digest_auth_proofs(
+                    &username,
+                    "default",
+                    &password,
+                    "server-nonce",
+                    fields["cnonce"],
+                    "hdfs/test",
+                );
+                assert_eq!(fields["response"], client_proof);
+                if corrupt_proof {
+                    let replacement = if server_proof.starts_with('0') {
+                        "1"
+                    } else {
+                        "0"
+                    };
+                    server_proof.replace_range(..1, replacement);
+                }
+                let reply = RpcSaslProto {
+                    state: if proof_in_challenge {
+                        SaslState::Challenge
+                    } else {
+                        SaslState::Success
+                    } as i32,
+                    token: Some(format!("rspauth={server_proof}").into_bytes()),
+                    ..Default::default()
+                };
+                send_reply(&mut server, &reply).await;
+                if corrupt_proof {
+                    let mut data = [0; 1];
+                    assert_eq!(
+                        server.read(&mut data).await.unwrap(),
+                        0,
+                        "failed proof must close without application data"
+                    );
+                } else {
+                    if proof_in_challenge {
+                        let response = read_request(&mut server).await;
+                        assert_eq!(response.state(), SaslState::Response);
+                        assert_eq!(response.token, Some(vec![]));
+                        assert!(response.auths.is_empty());
+                        send_reply(
+                            &mut server,
+                            &RpcSaslProto {
+                                state: SaslState::Success as i32,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    }
+                    let mut data = [0; 7];
+                    server.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"request");
+                    server.write_all(b"response").await.unwrap();
+                }
+            };
+            tokio::join!(client, server);
+        })
+        .await
+        .expect("DIGEST negotiation and application handoff must finish promptly");
+    }
+
+    #[tokio::test]
+    async fn digest_negotiation_authenticates_and_hands_off_application_data() {
+        if !digest_test_runs_in_child(
+            "digest_negotiation_authenticates_and_hands_off_application_data",
+        ) {
+            return;
+        }
+        // Published RFC 2831 section 4 example checks the independent proof calculator.
+        assert_eq!(
+            digest_auth_proofs(
+                "chris",
+                "elwood.innosoft.com",
+                "secret",
+                "OA6MG9tEQGm2hh",
+                "OA6MHXh6VqTrRk",
+                "imap/elwood.innosoft.com",
+            ),
+            (
+                "d388dad90d4bbd760a152321f2143af7".to_string(),
+                "ea40f60335c427b5527b84dbabcdfffd".to_string()
+            )
+        );
+        for proof_in_challenge in [false, true] {
+            digest_negotiation_handoff(proof_in_challenge, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn digest_negotiation_rejects_corrupt_server_proof() {
+        if !digest_test_runs_in_child("digest_negotiation_rejects_corrupt_server_proof") {
+            return;
+        }
+        digest_negotiation_handoff(false, true).await;
+    }
+
     #[tokio::test]
     async fn secure_connections_require_opt_in_for_simple_fallback() {
         let directory = tempfile::tempdir().unwrap();
