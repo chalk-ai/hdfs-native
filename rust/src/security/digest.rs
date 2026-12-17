@@ -24,7 +24,7 @@ type TdesCBCEnc = cbc::Encryptor<des::TdesEde2>;
 type TdesCBCDec = cbc::Decryptor<des::TdesEde2>;
 
 static CHALLENGE_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#",?([a-zA-Z0-9]+)=("([^"]+)"|([^,]+)),?"#).unwrap());
+    Lazy::new(|| Regex::new(r#",?([a-zA-Z0-9]+)=("([^"]+)"|([^,]*)),?"#).unwrap());
 static RESPONSE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new("rspauth=([a-f0-9]{32})").unwrap());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -156,16 +156,18 @@ impl TryFrom<&[u8]> for Challenge {
         let decoded = std::str::from_utf8(value)
             .map_err(|_| HdfsError::SASLError("DIGEST challenge is not valid UTF-8".to_string()))?;
         let mut options: HashMap<String, String> = HashMap::new();
+        let mut maxbuf = 65536;
         for capture in CHALLENGE_PATTERN.captures_iter(decoded) {
-            let key = capture.get(1).unwrap().as_str().to_string();
+            let key = capture.get(1).unwrap().as_str();
             // Third group is quoted value, fourth is non-quoted value
-            let value = capture
-                .get(3)
-                .or(capture.get(4))
-                .unwrap()
-                .as_str()
-                .to_string();
-            options.insert(key, value);
+            let value = capture.get(3).or(capture.get(4)).unwrap().as_str();
+            if key == "maxbuf" {
+                maxbuf = value.parse().map_err(|_| {
+                    HdfsError::SASLError("Invalid maxbuf in DIGEST challenge".to_string())
+                })?;
+            } else if !value.is_empty() {
+                options.insert(key.to_string(), value.to_string());
+            }
         }
 
         let realm = options.remove("realm").ok_or(HdfsError::SASLError(
@@ -182,12 +184,6 @@ impl TryFrom<&[u8]> for Challenge {
             .split(',')
             .map(|s| s.try_into())
             .collect::<Result<Vec<Qop>>>()?;
-        let maxbuf: u32 = options
-            .get("maxbuf")
-            .map(|maxbuf| maxbuf.parse())
-            .transpose()
-            .map_err(|_| HdfsError::SASLError("Invalid maxbuf in DIGEST challenge".to_string()))?
-            .unwrap_or(65536);
         let cipher = options
             .remove("cipher")
             .map(|c| c.split(',').map(|s| s.to_string()).collect());
@@ -620,6 +616,18 @@ mod test {
                 Some(&b"realm=default,nonce=test,qop=auth,maxbuf=malformed"[..]),
                 "Invalid maxbuf in DIGEST challenge",
             ),
+            (
+                Some(&b"realm=default,nonce=test,qop=auth,maxbuf="[..]),
+                "Invalid maxbuf in DIGEST challenge",
+            ),
+            (
+                Some(&b"realm=default,nonce=test,qop=auth,maxbuf=,maxbuf=4096"[..]),
+                "Invalid maxbuf in DIGEST challenge",
+            ),
+            (
+                Some(&b"realm=default,nonce=test,qop=auth,maxbuf=4294967296"[..]),
+                "Invalid maxbuf in DIGEST challenge",
+            ),
         ] {
             assert!(matches!(
                 pending_session().step(challenge),
@@ -684,6 +692,7 @@ mod test {
 
         let challenge = Challenge::try_from(token.as_slice()).unwrap();
         assert_eq!(challenge.realm, "default");
+        assert_eq!(challenge.maxbuf, 65536);
         assert_eq!(challenge.qop, vec![Qop::AuthConf, Qop::Auth]);
         assert_eq!(
             challenge

@@ -313,7 +313,12 @@ impl SaslReader {
             _ => (),
         }
 
-        let sasl_response = RpcSaslProto::decode_length_delimited(&mut bytes)?;
+        // An omitted required state must be distinguishable from SUCCESS.
+        let mut sasl_response = RpcSaslProto {
+            state: -1,
+            ..Default::default()
+        };
+        sasl_response.merge_length_delimited(bytes)?;
         Ok(sasl_response)
     }
 
@@ -877,16 +882,17 @@ mod negotiation_tests {
     }
 
     async fn send_reply(server: &mut TcpStream, reply: &RpcSaslProto) {
+        send_encoded_reply(server, &reply.encode_length_delimited_to_vec()).await;
+    }
+
+    async fn send_encoded_reply(server: &mut TcpStream, reply: &[u8]) {
         let header = RpcResponseHeaderProto {
             call_id: SASL_CALL_ID as u32,
             status: RpcStatusProto::Success as i32,
             ..Default::default()
         };
-        let payload = [
-            header.encode_length_delimited_to_vec(),
-            reply.encode_length_delimited_to_vec(),
-        ]
-        .concat();
+        let mut payload = header.encode_length_delimited_to_vec();
+        payload.extend_from_slice(reply);
         server.write_u32(payload.len() as u32).await.unwrap();
         server.write_all(&payload).await.unwrap();
     }
@@ -995,9 +1001,14 @@ mod negotiation_tests {
                 ..Default::default()
             },
         ];
-        for reply in &replies {
+        let encoded_replies = replies
+            .iter()
+            .map(Message::encode_length_delimited_to_vec)
+            // A zero-length SASL protobuf omits the required state field.
+            .chain([vec![0]]);
+        for reply in encoded_replies {
             let (client, mut server) = socket_pair().await;
-            send_reply(&mut server, reply).await;
+            send_encoded_reply(&mut server, &reply).await;
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
                 negotiate_sasl_session(client, "test", &config),
