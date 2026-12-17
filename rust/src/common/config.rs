@@ -16,6 +16,43 @@ const HADOOP_HOME: &str = "HADOOP_HOME";
 
 pub(crate) const DEFAULT_FS: &str = "fs.defaultFS";
 
+pub(crate) const IPC_MAXIMUM_RESPONSE_LENGTH: &str = "ipc.maximum.response.length";
+const DEFAULT_MAXIMUM_RESPONSE_LENGTH: i32 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResponseLengthLimit {
+    Bounded(usize),
+    Unlimited,
+}
+
+impl ResponseLengthLimit {
+    pub(crate) fn validate(self, wire_length: i32) -> Result<usize> {
+        // Wire lengths must stay positive even when configuration disables the size limit.
+        if wire_length <= 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Invalid NameNode response length {wire_length}; expected a positive length"
+                ),
+            )
+            .into());
+        }
+        let length = wire_length as usize;
+        if let Self::Bounded(maximum) = self {
+            if length > maximum {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "NameNode response length {length} exceeds {IPC_MAXIMUM_RESPONSE_LENGTH}={maximum}; increase this setting to accept larger responses"
+                    ),
+                )
+                .into());
+            }
+        }
+        Ok(length)
+    }
+}
+
 // Name Service settings
 const HA_NAMENODES_PREFIX: &str = "dfs.ha.namenodes";
 const HA_NAMENODE_RPC_ADDRESS_PREFIX: &str = "dfs.namenode.rpc-address";
@@ -71,6 +108,25 @@ impl Configuration {
         self.get(key)
             .map(|v| v.to_lowercase() == "true")
             .unwrap_or(default)
+    }
+
+    pub(crate) fn response_length_limit(&self) -> Result<ResponseLengthLimit> {
+        let maximum = self
+            .get(IPC_MAXIMUM_RESPONSE_LENGTH)
+            .map(|value| {
+                value.trim().parse::<i32>().map_err(|_| {
+                    crate::HdfsError::InvalidArgument(format!(
+                        "{IPC_MAXIMUM_RESPONSE_LENGTH} must be a signed 32-bit integer in bytes; set a positive limit or a nonpositive value for unlimited responses"
+                    ))
+                })
+            })
+            .transpose()?
+            .unwrap_or(DEFAULT_MAXIMUM_RESPONSE_LENGTH);
+        Ok(if maximum > 0 {
+            ResponseLengthLimit::Bounded(maximum as usize)
+        } else {
+            ResponseLengthLimit::Unlimited
+        })
     }
 
     pub(crate) fn security_enabled(&self) -> bool {
@@ -409,6 +465,47 @@ mod test {
         DFS_CLIENT_WRITE_REPLACE_DATANODE_ON_FAILURE_POLICY_KEY, EntityResolver,
         HA_NAMENODE_RPC_ADDRESS_PREFIX, HA_NAMENODES_PREFIX, VIEWFS_MOUNTTABLE_PREFIX,
     };
+
+    #[test]
+    fn response_length_limit_configuration() {
+        let mut config = Configuration {
+            map: HashMap::new(),
+        };
+        let default = config.response_length_limit().unwrap();
+        assert_eq!(
+            default.validate(128 * 1024 * 1024).unwrap(),
+            128 * 1024 * 1024
+        );
+        assert!(default.validate(128 * 1024 * 1024 + 1).is_err());
+        for value in ["0", "-1", "-2147483648"] {
+            config.map.insert(
+                super::IPC_MAXIMUM_RESPONSE_LENGTH.to_string(),
+                value.to_string(),
+            );
+            let limit = config.response_length_limit().unwrap();
+            assert_eq!(limit.validate(i32::MAX).unwrap(), i32::MAX as usize);
+            for invalid in [0, -1, i32::MIN] {
+                assert!(limit.validate(invalid).is_err());
+            }
+        }
+        config.map.insert(
+            super::IPC_MAXIMUM_RESPONSE_LENGTH.to_string(),
+            " 8 ".to_string(),
+        );
+        let limit = config.response_length_limit().unwrap();
+        assert_eq!(limit.validate(8).unwrap(), 8);
+        assert!(limit.validate(9).is_err());
+        for value in ["", "invalid", "2147483648", "-2147483649"] {
+            config.map.insert(
+                super::IPC_MAXIMUM_RESPONSE_LENGTH.to_string(),
+                value.to_string(),
+            );
+            assert!(matches!(
+                config.response_length_limit(),
+                Err(crate::HdfsError::InvalidArgument(_))
+            ));
+        }
+    }
 
     #[test]
     fn test_mount_table_config() {

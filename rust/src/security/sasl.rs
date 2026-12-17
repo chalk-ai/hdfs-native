@@ -12,7 +12,9 @@ use tokio::{
 };
 
 use super::user::BlockTokenIdentifier;
-use crate::common::config::{Configuration, IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED};
+use crate::common::config::{
+    Configuration, IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED, ResponseLengthLimit,
+};
 use crate::proto::hdfs::{CipherOptionProto, CipherSuiteProto, DataEncryptionKeyProto};
 use crate::proto::{
     common::{
@@ -73,7 +75,7 @@ pub(crate) async fn negotiate_sasl_session(
     config: &Configuration,
 ) -> Result<(UserInfo, SaslReader, SaslWriter)> {
     let (reader, writer) = stream.into_split();
-    let reader = SaslReader::new(reader);
+    let reader = SaslReader::new(reader, config.response_length_limit()?);
     let writer = SaslWriter::new(writer);
 
     if !config.security_enabled() {
@@ -269,15 +271,21 @@ pub(crate) struct SaslReader {
     stream: OwnedReadHalf,
     session: Option<Arc<Mutex<Box<dyn SaslSession>>>>,
     buffer: Bytes,
+    response_length_limit: ResponseLengthLimit,
 }
 
 impl SaslReader {
-    fn new(stream: OwnedReadHalf) -> Self {
+    fn new(stream: OwnedReadHalf, response_length_limit: ResponseLengthLimit) -> Self {
         SaslReader {
             stream,
             session: None,
             buffer: Bytes::new(),
+            response_length_limit,
         }
+    }
+
+    pub(crate) fn response_length_limit(&self) -> ResponseLengthLimit {
+        self.response_length_limit
     }
 
     fn set_session(&mut self, session: Arc<Mutex<Box<dyn SaslSession>>>) {
@@ -288,9 +296,11 @@ impl SaslReader {
         let mut buf = [0u8; 4];
         self.stream.read_exact(&mut buf).await?;
 
-        let msg_length = u32::from_be_bytes(buf);
+        let msg_length = self
+            .response_length_limit
+            .validate(i32::from_be_bytes(buf))?;
 
-        let mut buf = BytesMut::zeroed(msg_length as usize);
+        let mut buf = BytesMut::zeroed(msg_length);
         self.stream.read_exact(&mut buf).await?;
 
         let mut bytes = buf.freeze();
@@ -1043,7 +1053,7 @@ mod negotiation_tests {
             let (client, mut server) = socket_pair().await;
             let (reader, writer) = client.into_split();
             let client = negotiate_sasl(
-                SaslReader::new(reader),
+                SaslReader::new(reader, ResponseLengthLimit::Bounded(128 * 1024 * 1024)),
                 SaslWriter::new(writer),
                 config.fallback_to_simple_auth_allowed(),
                 |auths| select_method(auths, Some(&token)),
@@ -1084,5 +1094,84 @@ mod negotiation_tests {
         let mut data = [0; 16];
         reader.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"application data");
+    }
+
+    fn response_limit_config(directory: &std::path::Path, limit: usize) -> Configuration {
+        Configuration::new(
+            Some(directory.to_str().unwrap().to_string()),
+            Some(HashMap::from([
+                (
+                    "hadoop.security.authentication".to_string(),
+                    "kerberos".to_string(),
+                ),
+                (
+                    "ipc.client.fallback-to-simple-auth-allowed".to_string(),
+                    "true".to_string(),
+                ),
+                ("ipc.maximum.response.length".to_string(), limit.to_string()),
+            ])),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sasl_response_length_rejects_prefix_without_body() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = response_limit_config(directory.path(), 8);
+        for length in [9i32, 0, -1, i32::MIN] {
+            let (client, mut server) = socket_pair().await;
+            server.write_all(&length.to_be_bytes()).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                negotiate_sasl_session(client, "test", &config),
+            )
+            .await
+            .expect("invalid prefix must fail without waiting for a body");
+            assert!(
+                matches!(result, Err(HdfsError::IOError(error)) if error.kind() == io::ErrorKind::InvalidData)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sasl_response_length_accepts_boundary_and_rejects_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let reply = message(SaslState::Success);
+        let header = RpcResponseHeaderProto {
+            call_id: SASL_CALL_ID as u32,
+            status: RpcStatusProto::Success as i32,
+            ..Default::default()
+        };
+        let length = header.encoded_len()
+            + prost::length_delimiter_len(header.encoded_len())
+            + reply.encoded_len()
+            + prost::length_delimiter_len(reply.encoded_len());
+        let config = response_limit_config(directory.path(), length);
+        let (client, mut server) = socket_pair().await;
+        send_reply(&mut server, &reply).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            negotiate_sasl_session(client, "test", &config),
+        )
+        .await
+        .expect("response at the configured limit must finish");
+        assert!(result.is_ok());
+
+        let (client, mut server) = socket_pair().await;
+        server
+            .write_all(&(length as i32).to_be_bytes())
+            .await
+            .unwrap();
+        server.write_all(&[0]).await.unwrap();
+        server.shutdown().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            negotiate_sasl_session(client, "test", &config),
+        )
+        .await
+        .expect("truncated response must finish");
+        assert!(
+            matches!(result, Err(HdfsError::IOError(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+        );
     }
 }

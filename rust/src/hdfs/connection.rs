@@ -371,10 +371,13 @@ impl RpcListener {
         // Read the size of the message
         let mut buf = [0u8; 4];
         self.reader.read_exact(&mut buf).await?;
-        let msg_length = u32::from_be_bytes(buf);
+        let msg_length = self
+            .reader
+            .response_length_limit()
+            .validate(i32::from_be_bytes(buf))?;
 
         // Read the whole message
-        let mut buf = BytesMut::zeroed(msg_length as usize);
+        let mut buf = BytesMut::zeroed(msg_length);
         self.reader.read_exact(&mut buf).await?;
 
         let mut bytes = buf.freeze();
@@ -836,5 +839,100 @@ mod test {
         assert_eq!(router_state.len(), 2);
         assert_eq!(*router_state.get("ns-1").unwrap(), 5);
         assert_eq!(*router_state.get("ns-2").unwrap(), 7);
+    }
+}
+
+#[cfg(test)]
+mod response_length_tests {
+    use super::*;
+    use std::io;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    async fn listener_with_limit(limit: usize) -> (RpcListener, TcpStream) {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(socket.local_addr().unwrap()),
+            socket.accept()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let config = Configuration::new(
+            Some(directory.path().to_str().unwrap().to_string()),
+            Some(HashMap::from([
+                (
+                    "hadoop.security.authentication".to_string(),
+                    "simple".to_string(),
+                ),
+                ("ipc.maximum.response.length".to_string(), limit.to_string()),
+            ])),
+        )
+        .unwrap();
+        let (_, reader, _writer) = negotiate_sasl_session(client.unwrap(), "test", &config)
+            .await
+            .unwrap();
+        (
+            RpcListener::new(Arc::new(Mutex::new(Some(HashMap::new()))), reader, None),
+            server.unwrap().0,
+        )
+    }
+
+    #[tokio::test]
+    async fn rpc_response_length_rejects_prefix_without_body() {
+        for length in [9i32, 0, -1, i32::MIN] {
+            let (mut listener, mut server) = listener_with_limit(8).await;
+            server.write_all(&length.to_be_bytes()).await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(2), listener.read_response())
+                .await
+                .expect("invalid prefix must fail without waiting for a body");
+            assert!(
+                matches!(result, Err(HdfsError::IOError(error)) if error.kind() == io::ErrorKind::InvalidData)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_response_length_accepts_boundary_and_rejects_truncation() {
+        let response = common::RpcResponseHeaderProto {
+            call_id: 0,
+            status: RpcStatusProto::Success as i32,
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec();
+        let (mut listener, mut server) = listener_with_limit(response.len()).await;
+        let (send, receive) = oneshot::channel();
+        listener
+            .call_map
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert(0, send);
+        server
+            .write_all(&(response.len() as i32).to_be_bytes())
+            .await
+            .unwrap();
+        server.write_all(&response).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), listener.read_response())
+            .await
+            .expect("response at the configured limit must finish")
+            .unwrap();
+        assert!(receive.await.unwrap().unwrap().is_empty());
+
+        let (mut listener, mut server) = listener_with_limit(response.len()).await;
+        server
+            .write_all(&(response.len() as i32).to_be_bytes())
+            .await
+            .unwrap();
+        server
+            .write_all(&response[..response.len() - 1])
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), listener.read_response())
+            .await
+            .expect("truncated response must finish");
+        assert!(
+            matches!(result, Err(HdfsError::IOError(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+        );
     }
 }
