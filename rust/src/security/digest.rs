@@ -152,18 +152,11 @@ pub(super) struct Challenge {
 impl TryFrom<&[u8]> for Challenge {
     type Error = HdfsError;
 
-    fn try_from(value: &[u8]) -> std::prelude::v1::Result<Self, Self::Error> {
-        value.to_vec().try_into()
-    }
-}
-
-impl TryFrom<Vec<u8>> for Challenge {
-    type Error = HdfsError;
-
-    fn try_from(value: Vec<u8>) -> core::result::Result<Self, Self::Error> {
-        let decoded = String::from_utf8(value).unwrap();
+    fn try_from(value: &[u8]) -> Result<Self> {
+        let decoded = std::str::from_utf8(value)
+            .map_err(|_| HdfsError::SASLError("DIGEST challenge is not valid UTF-8".to_string()))?;
         let mut options: HashMap<String, String> = HashMap::new();
-        for capture in CHALLENGE_PATTERN.captures_iter(&decoded) {
+        for capture in CHALLENGE_PATTERN.captures_iter(decoded) {
             let key = capture.get(1).unwrap().as_str().to_string();
             // Third group is quoted value, fourth is non-quoted value
             let value = capture
@@ -191,7 +184,9 @@ impl TryFrom<Vec<u8>> for Challenge {
             .collect::<Result<Vec<Qop>>>()?;
         let maxbuf: u32 = options
             .get("maxbuf")
-            .map(|mb| mb.parse().unwrap())
+            .map(|maxbuf| maxbuf.parse())
+            .transpose()
+            .map_err(|_| HdfsError::SASLError("Invalid maxbuf in DIGEST challenge".to_string()))?
             .unwrap_or(65536);
         let cipher = options
             .remove("cipher")
@@ -390,8 +385,10 @@ impl SaslSession for DigestSaslSession {
     fn step(&mut self, token: Option<&[u8]>) -> Result<(Vec<u8>, bool)> {
         match core::mem::replace(&mut self.state, DigestState::Errored) {
             DigestState::Pending => {
-                // First step, token is a challenge
-                let challenge: Challenge = token.unwrap().try_into().unwrap();
+                let token = token.ok_or_else(|| {
+                    HdfsError::SASLError("Missing DIGEST challenge token".to_string())
+                })?;
+                let challenge = Challenge::try_from(token)?;
 
                 let qop = choose_qop(challenge.qop)?;
                 let cipher = match (qop, &challenge.cipher) {
@@ -433,10 +430,13 @@ impl SaslSession for DigestSaslSession {
                 Ok((message.as_bytes().to_vec(), false))
             }
             DigestState::Stepped(ctx) => {
-                let token_str = String::from_utf8(token.unwrap().to_vec()).map_err(|_| {
-                    HdfsError::SASLError("Failed to parse token as UTF-8 string".to_string())
+                let token = token.ok_or_else(|| {
+                    HdfsError::SASLError("Missing DIGEST server proof token".to_string())
                 })?;
-                if let Some(captures) = RESPONSE_PATTERN.captures(&token_str) {
+                let token_str = std::str::from_utf8(token).map_err(|_| {
+                    HdfsError::SASLError("DIGEST server proof is not valid UTF-8".to_string())
+                })?;
+                if let Some(captures) = RESPONSE_PATTERN.captures(token_str) {
                     let rspauth = captures.get(1).unwrap();
                     if rspauth.as_str() != self.compute(&ctx, false) {
                         return Err(HdfsError::SASLError(
@@ -585,17 +585,76 @@ mod test {
     };
 
     use super::{DigestSaslSession, DigestState};
-    use crate::security::sasl::SaslSession;
+    use crate::{HdfsError, security::sasl::SaslSession};
 
-    #[test]
-    fn user_info_requires_completed_authentication() {
-        let mut session = DigestSaslSession {
+    const AUTH_CHALLENGE: &[u8] = b"realm=default,nonce=server-nonce,qop=auth";
+
+    fn pending_session() -> DigestSaslSession {
+        DigestSaslSession {
             auth_id: "test".to_string(),
             password: "fake-secret".to_string(),
             service: "hdfs".to_string(),
             hostname: "test".to_string(),
             state: DigestState::Pending,
-        };
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_digest_challenges() {
+        for (challenge, error) in [
+            (None, "Missing DIGEST challenge token"),
+            (Some(&b"\xff"[..]), "DIGEST challenge is not valid UTF-8"),
+            (
+                Some(&b"nonce=test,qop=auth"[..]),
+                "No realm supplied in DIGEST challenge",
+            ),
+            (
+                Some(&b"realm=default,qop=auth"[..]),
+                "No nonce supplied in DIGEST challenge",
+            ),
+            (
+                Some(&b"realm=default,nonce=test"[..]),
+                "No qop supplied in DIGEST challenge",
+            ),
+            (
+                Some(&b"realm=default,nonce=test,qop=auth,maxbuf=malformed"[..]),
+                "Invalid maxbuf in DIGEST challenge",
+            ),
+        ] {
+            assert!(matches!(
+                pending_session().step(challenge),
+                Err(HdfsError::SASLError(reason)) if reason == error
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_digest_server_proof() {
+        for (proof, error) in [
+            (None, "Missing DIGEST server proof token"),
+            (Some(&b"\xff"[..]), "DIGEST server proof is not valid UTF-8"),
+            (
+                Some(&b"no-proof"[..]),
+                "Message from server did not contain rspauth",
+            ),
+            (
+                Some(&b"rspauth=00000000000000000000000000000000"[..]),
+                "rspauth from server did not match",
+            ),
+        ] {
+            let mut session = pending_session();
+            let (_, finished) = session.step(Some(AUTH_CHALLENGE)).unwrap();
+            assert!(!finished);
+            assert!(matches!(
+                session.step(proof),
+                Err(HdfsError::SASLError(reason)) if reason == error
+            ));
+        }
+    }
+
+    #[test]
+    fn user_info_requires_completed_authentication() {
+        let mut session = pending_session();
         assert!(session.get_user_info().is_err());
         session.state = DigestState::Stepped(DigestContext {
             nonce: "server-nonce".to_string(),
@@ -623,7 +682,7 @@ mod test {
             97, 108, 103, 111, 114, 105, 116, 104, 109, 61, 109, 100, 53, 45, 115, 101, 115, 115,
         ];
 
-        let challenge: Challenge = token.try_into().unwrap();
+        let challenge = Challenge::try_from(token.as_slice()).unwrap();
         assert_eq!(challenge.realm, "default");
         assert_eq!(challenge.qop, vec![Qop::AuthConf, Qop::Auth]);
         assert_eq!(

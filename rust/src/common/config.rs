@@ -26,6 +26,8 @@ const DFS_CLIENT_FAILOVER_PROXY_PROVIDER: &str = "dfs.client.failover.proxy.prov
 const DFS_DATA_TRANSFER_PROTECTION: &str = "dfs.data.transfer.protection";
 
 const HADOOP_SECURITY_AUTHENTICATION: &str = "hadoop.security.authentication";
+pub(crate) const IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED: &str =
+    "ipc.client.fallback-to-simple-auth-allowed";
 
 // Viewfs settings
 const VIEWFS_MOUNTTABLE_PREFIX: &str = "fs.viewfs.mounttable";
@@ -74,6 +76,10 @@ impl Configuration {
     pub(crate) fn security_enabled(&self) -> bool {
         self.get(HADOOP_SECURITY_AUTHENTICATION)
             .is_some_and(|c| c != "simple")
+    }
+
+    pub(crate) fn fallback_to_simple_auth_allowed(&self) -> bool {
+        self.get_boolean(IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED, false)
     }
 
     pub(crate) fn data_transfer_protection_enabled(&self) -> bool {

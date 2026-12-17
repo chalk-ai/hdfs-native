@@ -90,8 +90,10 @@ The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xm
 - `dfs.client.block.write.replace-datanode-on-failure.best-effort`
 - `fs.viewfs.mounttable.*.link.*` - ViewFS links
 - `fs.viewfs.mounttable.*.linkFallback` - ViewFS link fallback
+- `hadoop.security.authentication` - The default, `simple`, connects directly with SIMPLE authentication. Set to `kerberos` to negotiate an authenticated NameNode SASL session.
+- `ipc.client.fallback-to-simple-auth-allowed` - Defaults to `false`. Set to `true` to allow a NameNode to fall back to unauthenticated SIMPLE during SASL negotiation.
 
-All other settings are generally assumed to be the defaults currently. For instance, security is assumed to be enabled and SASL negotiation is always done, but on insecure clusters this will just do SIMPLE authentication. Any setups that require other customized Hadoop client configs may not work correctly.
+Other Hadoop settings are generally assumed to use their defaults.
 
 ## Building
 

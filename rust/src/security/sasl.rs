@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::user::BlockTokenIdentifier;
-use crate::common::config::Configuration;
+use crate::common::config::{Configuration, IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED};
 use crate::proto::hdfs::{CipherOptionProto, CipherSuiteProto, DataEncryptionKeyProto};
 use crate::proto::{
     common::{
@@ -29,7 +29,7 @@ use crate::security::digest::DigestSaslSession;
 use crate::{HdfsError, Result};
 
 use super::gssapi::GssapiSession;
-use super::user::{User, UserInfo};
+use super::user::{Token, User, UserInfo};
 
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 type Aes192Ctr = ctr::Ctr128BE<aes::Aes192>;
@@ -73,32 +73,85 @@ pub(crate) async fn negotiate_sasl_session(
     config: &Configuration,
 ) -> Result<(UserInfo, SaslReader, SaslWriter)> {
     let (reader, writer) = stream.into_split();
-    let mut reader = SaslReader::new(reader);
-    let mut writer = SaslWriter::new(writer);
+    let reader = SaslReader::new(reader);
+    let writer = SaslWriter::new(writer);
 
     if !config.security_enabled() {
         return Ok((User::get_simple_user(), reader, writer));
     }
 
-    let rpc_sasl = RpcSaslProto {
-        state: SaslState::Negotiate as i32,
-        ..Default::default()
-    };
+    negotiate_sasl(
+        reader,
+        writer,
+        config.fallback_to_simple_auth_allowed(),
+        |auths| {
+            let user = User::get();
+            select_method(auths, user.get_token(HDFS_DELEGATION_TOKEN, service))
+        },
+    )
+    .await
+}
 
-    writer.send_sasl_message(&rpc_sasl).await?;
+async fn negotiate_sasl(
+    mut reader: SaslReader,
+    mut writer: SaslWriter,
+    allow_simple_fallback: bool,
+    select_method: impl Fn(&[SaslAuth]) -> Result<(SaslAuth, Box<dyn SaslSession>)>,
+) -> Result<(UserInfo, SaslReader, SaslWriter)> {
+    writer
+        .send_sasl_message(&RpcSaslProto {
+            state: SaslState::Negotiate as i32,
+            ..Default::default()
+        })
+        .await?;
 
-    let mut done = false;
     let mut session: Option<Box<dyn SaslSession>> = None;
-    while !done {
-        let mut response: Option<RpcSaslProto> = None;
+    let session = loop {
         let message = reader.read_response().await?;
-        debug!("Handling SASL message: {:?}", message);
-        match SaslState::try_from(message.state)
-            .map_err(|_| HdfsError::SASLError("Invalid SASL negotiation state".to_string()))?
-        {
+        let state = SaslState::try_from(message.state)
+            .map_err(|_| HdfsError::SASLError("Invalid SASL negotiation state".to_string()))?;
+        debug!("Handling SASL state {state:?}");
+        let response = match state {
             SaslState::Negotiate => {
-                let (mut selected_auth, mut selected_session) =
-                    select_method(&message.auths, service)?;
+                if session.is_some() {
+                    return Err(HdfsError::SASLError(
+                        "Repeated SASL negotiation after mechanism selection".to_string(),
+                    ));
+                }
+                let (mut selected_auth, mut selected_session) = match select_method(&message.auths)
+                {
+                    Ok(selected) => selected,
+                    Err(HdfsError::NoSASLMechanism) => {
+                        let mut simple_auth = message
+                            .auths
+                            .into_iter()
+                            .find(|auth| {
+                                matches!(AuthMethod::parse(&auth.method), Some(AuthMethod::Simple))
+                            })
+                            .ok_or(HdfsError::NoSASLMechanism)?;
+                        if message.token.is_some_and(|token| !token.is_empty())
+                            || simple_auth
+                                .challenge
+                                .as_ref()
+                                .is_some_and(|token| !token.is_empty())
+                        {
+                            return Err(HdfsError::SASLError(
+                                "Unexpected SASL token during SIMPLE negotiation".to_string(),
+                            ));
+                        }
+                        check_simple_fallback(allow_simple_fallback)?;
+                        simple_auth.challenge = None;
+                        writer
+                            .send_sasl_message(&RpcSaslProto {
+                                state: SaslState::Initiate as i32,
+                                auths: vec![simple_auth],
+                                ..Default::default()
+                            })
+                            .await?;
+                        return Ok((User::get_simple_user(), reader, writer));
+                    }
+                    Err(err) => return Err(err),
+                };
                 let (token, finished) =
                     selected_session.step(selected_auth.challenge.as_deref())?;
                 if finished {
@@ -107,17 +160,14 @@ pub(crate) async fn negotiate_sasl_session(
                     ));
                 }
                 session = Some(selected_session);
-
-                // Response shouldn't contain the challenge
                 selected_auth.challenge = None;
 
-                let r = RpcSaslProto {
+                RpcSaslProto {
                     state: SaslState::Initiate as i32,
-                    auths: Vec::from([selected_auth]),
+                    auths: vec![selected_auth],
                     token: Some(token),
                     ..Default::default()
-                };
-                response = Some(r);
+                }
             }
             SaslState::Challenge => {
                 let (token, _) = session
@@ -127,51 +177,47 @@ pub(crate) async fn negotiate_sasl_session(
                             "SASL challenge before mechanism selection".to_string(),
                         )
                     })?
-                    .step(message.token.as_ref().map(|t| &t[..]))?;
+                    .step(message.token.as_deref())?;
 
-                let r = RpcSaslProto {
+                RpcSaslProto {
                     state: SaslState::Response as i32,
                     token: Some(token),
                     ..Default::default()
-                };
-                response = Some(r);
+                }
             }
             SaslState::Success => {
-                if let Some(token) = message.token.as_ref() {
-                    let (_, finished) = session
-                        .as_mut()
-                        .ok_or_else(|| {
-                            HdfsError::SASLError(
-                                "SASL success before mechanism selection".to_string(),
-                            )
-                        })?
-                        .step(Some(&token[..]))?;
+                let Some(mut session) = session else {
+                    if !message.auths.is_empty()
+                        || message.token.is_some_and(|token| !token.is_empty())
+                    {
+                        return Err(HdfsError::SASLError(
+                            "Invalid SASL success before mechanism selection".to_string(),
+                        ));
+                    }
+                    check_simple_fallback(allow_simple_fallback)?;
+                    return Ok((User::get_simple_user(), reader, writer));
+                };
+                if let Some(token) = message.token.as_deref() {
+                    let (_, finished) = session.step(Some(token))?;
                     if !finished {
                         return Err(HdfsError::SASLError(
                             "Client not finished after server success".to_string(),
                         ));
                     }
                 }
-                done = true;
+                break session;
             }
             _ => {
                 return Err(HdfsError::SASLError(
                     "Unexpected SASL negotiation state".to_string(),
                 ));
             }
-        }
+        };
 
-        if let Some(r) = response {
-            debug!("Sending SASL response {:?}", r);
-            writer.send_sasl_message(&r).await?;
-        }
-    }
+        writer.send_sasl_message(&response).await?;
+    };
 
-    // A server success cannot replace completed client authentication. Each
-    // mechanism exposes user information only after validating its final token.
-    let session = session.ok_or_else(|| {
-        HdfsError::SASLError("SASL success before mechanism selection".to_string())
-    })?;
+    // A server success cannot replace completed client authentication.
     let user_info = session.get_user_info()?;
     let session = session
         .has_security_layer()
@@ -184,15 +230,22 @@ pub(crate) async fn negotiate_sasl_session(
     Ok((user_info, reader, writer))
 }
 
-fn select_method(auths: &[SaslAuth], service: &str) -> Result<(SaslAuth, Box<dyn SaslSession>)> {
-    // Explicit simple mode bypasses SASL. Secure connections must select an
-    // authenticated mechanism even when the peer offers SIMPLE first.
-    let user = User::get();
-    for auth in auths.iter() {
-        match (
-            AuthMethod::parse(&auth.method),
-            user.get_token(HDFS_DELEGATION_TOKEN, service),
-        ) {
+fn check_simple_fallback(allowed: bool) -> Result<()> {
+    if allowed {
+        Ok(())
+    } else {
+        Err(HdfsError::SASLError(format!(
+            "The NameNode requested SIMPLE authentication. Set {IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED}=true to allow fallback"
+        )))
+    }
+}
+
+fn select_method(
+    auths: &[SaslAuth],
+    delegation_token: Option<&Token>,
+) -> Result<(SaslAuth, Box<dyn SaslSession>)> {
+    for auth in auths {
+        match (AuthMethod::parse(&auth.method), delegation_token) {
             (Some(AuthMethod::Kerberos), _) => {
                 let session = GssapiSession::new(auth.protocol(), auth.server_id())?;
                 return Ok((auth.clone(), Box::new(session)));
@@ -322,7 +375,7 @@ impl SaslWriter {
     }
 
     async fn send_sasl_message(&mut self, message: &RpcSaslProto) -> io::Result<()> {
-        debug!("Sending SASL message {:?}", message);
+        debug!("Sending SASL state {:?}", message.state());
 
         let header_buf = Self::create_request_header().encode_length_delimited_to_vec();
         let message_buf = message.encode_length_delimited_to_vec();
@@ -775,42 +828,167 @@ mod negotiation_tests {
         (client.unwrap(), server.unwrap().0)
     }
 
-    fn config(directory: &std::path::Path, authentication: &str) -> Configuration {
+    fn config(
+        directory: &std::path::Path,
+        authentication: &str,
+        fallback: Option<&str>,
+    ) -> Configuration {
+        let mut settings = HashMap::from([(
+            "hadoop.security.authentication".to_string(),
+            authentication.to_string(),
+        )]);
+        if let Some(fallback) = fallback {
+            settings.insert(
+                IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED.to_string(),
+                fallback.to_string(),
+            );
+        }
         Configuration::new(
             Some(directory.to_str().unwrap().to_string()),
-            Some(HashMap::from([(
-                "hadoop.security.authentication".to_string(),
-                authentication.to_string(),
-            )])),
+            Some(settings),
         )
         .unwrap()
     }
 
+    fn message(state: SaslState) -> RpcSaslProto {
+        RpcSaslProto {
+            state: state as i32,
+            ..Default::default()
+        }
+    }
+
+    fn simple_offer() -> RpcSaslProto {
+        RpcSaslProto {
+            auths: vec![SaslAuth {
+                method: "SIMPLE".to_string(),
+                ..Default::default()
+            }],
+            ..message(SaslState::Negotiate)
+        }
+    }
+
+    async fn read_request(server: &mut TcpStream) -> RpcSaslProto {
+        let mut payload = vec![0; server.read_u32().await.unwrap() as usize];
+        server.read_exact(&mut payload).await.unwrap();
+        let mut payload = payload.as_slice();
+        let header = RpcRequestHeaderProto::decode_length_delimited(&mut payload).unwrap();
+        assert_eq!(header.call_id, SASL_CALL_ID);
+        RpcSaslProto::decode_length_delimited(&mut payload).unwrap()
+    }
+
+    async fn send_reply(server: &mut TcpStream, reply: &RpcSaslProto) {
+        let header = RpcResponseHeaderProto {
+            call_id: SASL_CALL_ID as u32,
+            status: RpcStatusProto::Success as i32,
+            ..Default::default()
+        };
+        let payload = [
+            header.encode_length_delimited_to_vec(),
+            reply.encode_length_delimited_to_vec(),
+        ]
+        .concat();
+        server.write_u32(payload.len() as u32).await.unwrap();
+        server.write_all(&payload).await.unwrap();
+    }
+
     #[tokio::test]
-    async fn secure_connections_reject_simple_and_unselected_mechanisms() {
+    async fn secure_connections_require_opt_in_for_simple_fallback() {
         let directory = tempfile::tempdir().unwrap();
-        let config = config(directory.path(), "kerberos");
         let replies = [
+            simple_offer(),
+            message(SaslState::Success),
             RpcSaslProto {
-                state: SaslState::Negotiate as i32,
-                auths: vec![SaslAuth {
-                    method: "SIMPLE".to_string(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            RpcSaslProto {
-                state: SaslState::Success as i32,
-                ..Default::default()
-            },
-            RpcSaslProto {
-                state: SaslState::Success as i32,
                 token: Some(Vec::new()),
-                ..Default::default()
+                ..message(SaslState::Success)
+            },
+        ];
+        for fallback in [None, Some("false")] {
+            let config = config(directory.path(), "kerberos", fallback);
+            for reply in &replies {
+                let (client, mut server) = socket_pair().await;
+                send_reply(&mut server, reply).await;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    negotiate_sasl_session(client, "test", &config),
+                )
+                .await
+                .expect("SIMPLE fallback must be rejected promptly");
+                assert!(matches!(
+                    result,
+                    Err(HdfsError::SASLError(reason))
+                        if reason.contains(IPC_CLIENT_FALLBACK_TO_SIMPLE_AUTH_ALLOWED)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn opted_in_simple_fallback_hands_off_application_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path(), "kerberos", Some("true"));
+        for reply in [
+            simple_offer(),
+            message(SaslState::Success),
+            RpcSaslProto {
+                token: Some(Vec::new()),
+                ..message(SaslState::Success)
+            },
+        ] {
+            let (client, mut server) = socket_pair().await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let client = async {
+                    let (user, mut reader, mut writer) =
+                        negotiate_sasl_session(client, "test", &config)
+                            .await
+                            .unwrap();
+                    assert_eq!(user.real_user, None);
+                    assert!(user.effective_user.is_some());
+                    writer.write_all(b"request").await.unwrap();
+                    let mut data = [0; 8];
+                    reader.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"response");
+                };
+                let server = async {
+                    assert_eq!(
+                        read_request(&mut server).await.state(),
+                        SaslState::Negotiate
+                    );
+                    send_reply(&mut server, &reply).await;
+                    if reply.state() == SaslState::Negotiate {
+                        let initiate = read_request(&mut server).await;
+                        assert_eq!(initiate.state(), SaslState::Initiate);
+                        assert_eq!(initiate.auths, reply.auths);
+                        assert!(initiate.token.is_none());
+                    }
+                    let mut data = [0; 7];
+                    server.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"request");
+                    server.write_all(b"response").await.unwrap();
+                };
+                tokio::join!(client, server);
+            })
+            .await
+            .expect("SIMPLE fallback must hand off without a further SASL acknowledgement");
+        }
+    }
+
+    #[tokio::test]
+    async fn opted_in_simple_fallback_rejects_malformed_negotiation() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path(), "kerberos", Some("true"));
+        let mut simple_with_challenge = simple_offer();
+        simple_with_challenge.auths[0].challenge = Some(vec![1]);
+        let replies = [
+            message(SaslState::Challenge),
+            message(SaslState::Response),
+            simple_with_challenge,
+            RpcSaslProto {
+                token: Some(vec![1]),
+                ..simple_offer()
             },
             RpcSaslProto {
-                state: SaslState::Challenge as i32,
-                ..Default::default()
+                token: Some(vec![1]),
+                ..message(SaslState::Success)
             },
             RpcSaslProto {
                 state: i32::MAX,
@@ -819,35 +997,71 @@ mod negotiation_tests {
         ];
         for reply in &replies {
             let (client, mut server) = socket_pair().await;
-            let header = RpcResponseHeaderProto {
-                call_id: SASL_CALL_ID as u32,
-                status: RpcStatusProto::Success as i32,
-                ..Default::default()
-            };
-            let payload = [
-                header.encode_length_delimited_to_vec(),
-                reply.encode_length_delimited_to_vec(),
-            ]
-            .concat();
-            server.write_u32(payload.len() as u32).await.unwrap();
-            server.write_all(&payload).await.unwrap();
+            send_reply(&mut server, reply).await;
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
                 negotiate_sasl_session(client, "test", &config),
             )
             .await
-            .expect("invalid authentication response must finish promptly");
-            assert!(matches!(
-                result,
-                Err(HdfsError::NoSASLMechanism | HdfsError::SASLError(_))
-            ));
+            .expect("malformed authentication response must finish promptly");
+            assert!(matches!(result, Err(HdfsError::SASLError(_))), "{reply:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn opted_in_simple_fallback_cannot_replace_selected_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path(), "kerberos", Some("true"));
+        let token = Token {
+            alias: "test".to_string(),
+            identifier: b"test-identifier".to_vec(),
+            password: b"test-password".to_vec(),
+            kind: HDFS_DELEGATION_TOKEN.to_string(),
+            service: "test".to_string(),
+        };
+        let mut offers = simple_offer();
+        offers.auths.push(SaslAuth {
+            method: "TOKEN".to_string(),
+            mechanism: "DIGEST-MD5".to_string(),
+            protocol: Some("hdfs".to_string()),
+            server_id: Some("test".to_string()),
+            challenge: Some(b"realm=default,nonce=server-nonce,qop=auth".to_vec()),
+        });
+
+        for reply in [message(SaslState::Success), simple_offer()] {
+            let (client, mut server) = socket_pair().await;
+            let (reader, writer) = client.into_split();
+            let client = negotiate_sasl(
+                SaslReader::new(reader),
+                SaslWriter::new(writer),
+                config.fallback_to_simple_auth_allowed(),
+                |auths| select_method(auths, Some(&token)),
+            );
+            let server = async {
+                assert_eq!(
+                    read_request(&mut server).await.state(),
+                    SaslState::Negotiate
+                );
+                send_reply(&mut server, &offers).await;
+                let initiate = read_request(&mut server).await;
+                assert_eq!(initiate.state(), SaslState::Initiate);
+                assert_eq!(initiate.auths[0].method, "TOKEN");
+                assert!(initiate.auths[0].challenge.is_none());
+                send_reply(&mut server, &reply).await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client, server)
+            })
+            .await
+            .expect("an incomplete DIGEST session must finish with an error promptly");
+            assert!(matches!(result, Err(HdfsError::SASLError(_))), "{reply:?}");
         }
     }
 
     #[tokio::test]
     async fn explicitly_configured_simple_connections_skip_sasl() {
         let directory = tempfile::tempdir().unwrap();
-        let config = config(directory.path(), "simple");
+        let config = config(directory.path(), "simple", None);
         let (client, mut server) = socket_pair().await;
         let (_, reader, writer) = negotiate_sasl_session(client, "test", &config)
             .await
