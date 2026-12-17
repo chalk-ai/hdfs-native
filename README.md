@@ -90,8 +90,11 @@ The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xm
 - `dfs.client.block.write.replace-datanode-on-failure.best-effort`
 - `fs.viewfs.mounttable.*.link.*` - ViewFS links
 - `fs.viewfs.mounttable.*.linkFallback` - ViewFS link fallback
+- `hadoop.security.authentication` - The default, `simple`, connects directly with SIMPLE authentication. Set to `kerberos` to negotiate an authenticated NameNode SASL session.
+- `ipc.client.fallback-to-simple-auth-allowed` - Defaults to `false`. Set to `true` to allow a NameNode to fall back to unauthenticated SIMPLE during SASL negotiation.
+- `ipc.maximum.response.length` - Maximum bytes per NameNode response, including SASL negotiation and protected WRAP frames and ordinary RPC replies. Defaults to 128 MiB (134217728 bytes). Set a positive signed 32-bit integer to change the bound, or a nonpositive value to disable it, matching Hadoop. Malformed or out-of-range values are rejected. Wire response lengths must always be positive. This bounds each response, not aggregate heap use.
 
-All other settings are generally assumed to be the defaults currently. For instance, security is assumed to be enabled and SASL negotiation is always done, but on insecure clusters this will just do SIMPLE authentication. Any setups that require other customized Hadoop client configs may not work correctly.
+Other Hadoop settings are generally assumed to use their defaults.
 
 ## Building
 
